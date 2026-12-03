@@ -1,9 +1,11 @@
 #!/usr/bin/env python
+import io
 import logging
 from pathlib import Path
 from typing import ClassVar, cast
 
 import psutil
+from PIL import Image as PILImage
 from rich.cells import cell_len
 from rich.text import Text
 from textual import events
@@ -11,7 +13,10 @@ from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Gradient
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
+from textual.css.query import NoMatches
 from textual.screen import ModalScreen
+from textual.style import Style
 from textual.theme import Theme
 from textual.widgets import (
     Button,
@@ -22,10 +27,23 @@ from textual.widgets import (
     Static,
 )
 from textual.widgets.button import ButtonVariant
+from textual_image._terminal import get_cell_size
+from textual_image.renderable import (
+    Image as AutoRenderable,
+)
+from textual_image.renderable import (
+    SixelImage,
+    TGPImage,
+)
+from textual_image.widget import Image as TerminalImage
 
 from tiptoi_dl.api import TipToiAPI, languages
+from tiptoi_dl.images import gme_key, select_image_url
 
 logger = logging.getLogger(__name__)
+
+# The terminal probe must run at import time, before Textual starts its threads.
+IMAGE_PROTOCOLS_AVAILABLE = AutoRenderable in (TGPImage, SixelImage)
 
 
 # Colors inspired by Charm's lipgloss / bubbles defaults
@@ -210,6 +228,40 @@ class DetailScreen(ModalScreen[None]):
         padding: 1 2;
     }
 
+    #detail_body {
+        height: auto;
+        overflow-y: auto;
+    }
+
+    #detail_image {
+        width: 34;
+        height: auto;
+        padding-right: 1;
+        align: center top;
+    }
+
+    #detail_body.-narrow #detail_image {
+        width: 100%;
+        padding-right: 0;
+        padding-bottom: 1;
+    }
+
+    #detail_image_placeholder {
+        width: auto;
+        height: auto;
+        color: #A0A0A0;
+        text-align: center;
+    }
+
+    #detail_cover {
+        width: 32;
+    }
+
+    #detail_info {
+        width: 1fr;
+        height: auto;
+    }
+
     .detail_row {
         height: auto;
     }
@@ -249,8 +301,9 @@ class DetailScreen(ModalScreen[None]):
         super().__init__()
         self.item = item
         self.age_range = age_range
+        self._cover: TerminalImage | None = None
 
-    def _fields(self) -> list[tuple[str, str | Text]]:
+    def _fields(self) -> list[tuple[str, str | Content]]:
         item = self.item
         game_files = item.get("gameFiles", [])
         game_file = game_files[0] if game_files else {}
@@ -262,24 +315,161 @@ class DetailScreen(ModalScreen[None]):
             ("Released", item.get("releaseDate", "")[:10]),
             ("File", game_file.get("fileName", "")),
             ("Version", game_file.get("version", "")),
-            ("Shop", Text(shop_url, style=f"link {shop_url}") if shop_url else ""),
+            (
+                "Shop",
+                Content.styled(shop_url, Style(link=shop_url)) if shop_url else "",
+            ),
         ]
 
+    def _side_by_side(self) -> bool:
+        return self.app.size.width >= 100
+
     def compose(self) -> ComposeResult:
+        side_by_side = self._side_by_side()
         with Vertical(id="detail_dialog") as dialog:
             dialog.border_title = f" {self.item.get('name', '')} "
-            for label, value in self._fields():
-                if not value:
-                    continue
-                with Horizontal(classes="detail_row"):
-                    yield Static(label, classes="detail_label")
-                    yield Static(value, classes="detail_value", markup=False)
-            with VerticalScroll(id="detail_description"):
-                yield Static(
-                    self.item.get("description", "").strip() or "No description.",
-                    markup=False,
-                )
+            container = Horizontal if side_by_side else VerticalScroll
+            with container(id="detail_body", classes="" if side_by_side else "-narrow"):
+                with Vertical(id="detail_image"):
+                    yield Static("", id="detail_image_placeholder")
+                with Vertical(id="detail_info"):
+                    for label, value in self._fields():
+                        if not value:
+                            continue
+                        with Horizontal(classes="detail_row"):
+                            yield Static(label, classes="detail_label")
+                            yield Static(value, classes="detail_value", markup=False)
+                    with VerticalScroll(id="detail_description"):
+                        yield Static(
+                            self.item.get("description", "").strip()
+                            or "No description.",
+                            markup=False,
+                        )
         yield Footer()
+
+    def on_mount(self) -> None:
+        # is_mounted is still false while on_mount runs, and the worker may
+        # resume from its first await before the screen has finished mounting.
+        # Defer it until after the first refresh.
+        self.call_after_refresh(self._start_cover_worker)
+
+    def _start_cover_worker(self) -> None:
+        if self.is_mounted:
+            self.run_worker(self._load_cover(), exclusive=True, group="detail-cover")
+
+    def on_unmount(self) -> None:
+        if self._cover is not None:
+            self._cover.image = None
+            self._cover = None
+
+    async def _load_cover(self) -> None:
+        app = cast("TipToiDlApp", self.app)
+        try:
+            url = await app.resolve_image_url(self.item)
+        except Exception:
+            logger.exception("Failed to resolve cover image")
+            url = None
+        if not self.is_mounted:
+            return
+        if not url:
+            self._remove_image_column()
+            return
+        if not IMAGE_PROTOCOLS_AVAILABLE:
+            self._show_link(url)
+            return
+
+        placeholder = self.query_one("#detail_image_placeholder", Static)
+        placeholder.update("Loading image…")
+        data: bytes | None
+        try:
+            data = await app.load_image_bytes(url)
+        except Exception:
+            logger.exception("Failed to download cover image %s", url)
+            data = None
+            fallback = await app.fallback_image_url(self.item)
+            if fallback and fallback != url:
+                try:
+                    data = await app.load_image_bytes(fallback)
+                    url = fallback
+                except Exception:
+                    logger.exception(
+                        "Failed to download fallback cover image %s", fallback
+                    )
+                    data = None
+        if not self.is_mounted:
+            return
+        if data is None:
+            self._show_link(url, unavailable=True)
+            return
+
+        try:
+            image = PILImage.open(io.BytesIO(data))
+            image.load()
+        except Exception:
+            logger.exception("Failed to decode cover image %s", url)
+            self._show_link(url, unavailable=True)
+            return
+        if not self.is_mounted:
+            image.close()
+            return
+
+        self._cover = TerminalImage(id="detail_cover")
+        # Textual resolves an "auto" height to zero for a widget mounted after
+        # the initial layout, so calculate the cell height from the aspect
+        # ratio ourselves. Also cap it to the dialog's usable height; a clipped
+        # image is never rendered by the terminal graphics protocol.
+        cell_width, cell_height = get_cell_size()
+        max_height = max(6, int(self.app.size.height * 0.8) - 6)
+        target_width = 32
+        target_height = round(
+            target_width * (cell_width / cell_height) * (image.height / image.width)
+        )
+        if target_height > max_height:
+            target_width = max(
+                8,
+                round(
+                    max_height
+                    * (cell_height / cell_width)
+                    * (image.width / image.height)
+                ),
+            )
+            target_height = max_height
+        target_height = max(1, target_height)
+        self._cover.styles.width = target_width
+        self._cover.styles.height = target_height
+        await self.query_one("#detail_image").mount(self._cover)
+        await placeholder.remove()
+        # Render the image only after the widget has been laid out; otherwise it
+        # is rendered at 0x0 and the terminal image protocol never runs.
+        self.call_after_refresh(self._set_cover_image, image)
+
+    def _set_cover_image(self, image: PILImage.Image) -> None:
+        if not self.is_mounted or self._cover is None or not self._cover.is_mounted:
+            image.close()
+            return
+        self._cover.image = image
+        self._cover.refresh(layout=True)
+
+    def _show_link(self, url: str, unavailable: bool = False) -> None:
+        try:
+            placeholder = self.query_one("#detail_image_placeholder", Static)
+        except NoMatches:
+            return
+        link = Content.styled("Image", Style(link=url))
+        if unavailable:
+            placeholder.update(
+                Content.assemble(
+                    link, "\n", Content.styled("Preview unavailable", Style(dim=True))
+                )
+            )
+        else:
+            placeholder.update(link)
+
+    def _remove_image_column(self) -> None:
+        try:
+            self.query_one("#detail_image").remove()
+        except NoMatches:
+            return
 
 
 class InfoScreen(ModalScreen[None]):
@@ -526,6 +716,10 @@ class TipToiDlApp(App):
         self.api = TipToiAPI()
         self.catalog_items: list[dict] = []
         self.visible_items: list[dict] = []
+        self._product_image_map: dict[str, str] | None = None
+        self._product_image_map_failed = False
+        self._image_url_cache: dict[str, str | None] = {}
+        self._image_bytes_cache: dict[str, bytes] = {}
         self.set_language("de_DE")
 
     def compose(self) -> ComposeResult:
@@ -714,6 +908,62 @@ class TipToiDlApp(App):
         item = self._find_item(item_id)
         if item is not None:
             self.push_screen(DetailScreen(item, self._get_age_range(item)))
+
+    @staticmethod
+    def _image_cache_key(item: dict) -> str:
+        game_files = item.get("gameFiles") or []
+        if game_files:
+            game_file = game_files[0]
+            name = game_file.get("fileName") or game_file.get("url") or ""
+            if name:
+                return gme_key(name)
+        return str(item.get("id", ""))
+
+    async def _product_image_url(self, item: dict) -> str | None:
+        game_files = item.get("gameFiles") or []
+        if not game_files:
+            return None
+        game_file = game_files[0]
+        name = game_file.get("fileName") or game_file.get("url") or ""
+        if not name:
+            return None
+        if self._product_image_map is None:
+            if self._product_image_map_failed:
+                return None
+            try:
+                self._product_image_map = await self.api.get_product_image_map()
+            except Exception:
+                logger.exception("Failed to load product image map")
+                self._product_image_map_failed = True
+                return None
+        return self._product_image_map.get(gme_key(name))
+
+    async def resolve_image_url(self, item: dict) -> str | None:
+        """Return the cover URL for an item, caching the lookup per file."""
+        key = self._image_cache_key(item)
+        if key in self._image_url_cache:
+            return self._image_url_cache[key]
+        url = select_image_url(item)
+        if url is None:
+            url = await self._product_image_url(item)
+            if url is None and self._product_image_map_failed:
+                # Do not cache a miss caused by a failed lookup.
+                return None
+        self._image_url_cache[key] = url
+        return url
+
+    async def fallback_image_url(self, item: dict) -> str | None:
+        """Look up the scraped products.json cover for an item, if any."""
+        return await self._product_image_url(item)
+
+    async def load_image_bytes(self, url: str) -> bytes:
+        """Download an image once and cache the bytes for the session."""
+        cached = self._image_bytes_cache.get(url)
+        if cached is not None:
+            return cached
+        data = await self.api.get_image_bytes(url)
+        self._image_bytes_cache[url] = data
+        return data
 
     def download_item(self, item_id: str) -> None:
         item = self._find_item(item_id)

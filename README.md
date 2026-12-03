@@ -11,7 +11,7 @@ So I decided to build this little CLI that allows me to download and copy the au
 
 ## Setup
 
-tiptoi-dl requires Python 3.11 or newer.
+tiptoi-dl requires Python 3.12 or newer.
 
 ### Using uv (recommended)
 
@@ -47,6 +47,10 @@ On start, tiptoi-dl loads the full catalog and shows it in a table.
 | `Enter` | show details of the selected entry |
 | `Ctrl+D` | download the `.gme` file of the selected entry |
 | `Ctrl+Q` | quit |
+
+The details view shows the product cover on terminals that support the Kitty
+graphics protocol (for example Ghostty or Kitty) or Sixel. On other terminals a
+clickable image link is shown instead.
 
 If a TipToi pen is connected via USB and mounted, the `.gme` file is saved directly onto it.
 Otherwise it is saved into the current directory.

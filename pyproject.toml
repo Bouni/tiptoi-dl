@@ -3,12 +3,14 @@ name = "tiptoi-dl"
 version = "1.2.0"
 description = "A TipToi Download helper"
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dependencies = [
     "anyio>=4.14.2",
     "httpx>=0.28.1",
+    "pillow>=10.3.0",
     "psutil>=7.1.0",
     "textual>=8.2.8",
+    "textual-image>=0.14",
 ]
 
 [dependency-groups]

@@ -7,6 +7,8 @@ from typing import Literal, Self
 import anyio
 import httpx
 
+from tiptoi_dl.images import gme_key
+
 logger = logging.getLogger(__name__)
 
 # OAuth client credentials of the official tiptoi Manager app
@@ -18,6 +20,9 @@ languages = Literal["de_DE", "nl_NL", "fr_FR", "it_IT", "ru_RU"]
 
 # Public list of all audio files (id, version, url, fileName), no auth needed
 CSV_URL = "https://cdn.ravensburger.de/db/tiptoi.csv"
+
+# Scraped catalog used by the old CLI, includes cover image URLs per .gme file
+PRODUCT_IMAGES_URL = "https://bouni.github.io/tiptoi-dl/products.json"
 
 
 def parse_csv_catalog(data: bytes) -> list[dict]:
@@ -135,6 +140,22 @@ class TipToiAPI:
         r = await self.file_client.get(CSV_URL, timeout=30)
         r.raise_for_status()
         return parse_csv_catalog(r.content)
+
+    async def get_product_image_map(self) -> dict[str, str]:
+        """Map normalised .gme file names to cover image URLs."""
+        r = await self.file_client.get(PRODUCT_IMAGES_URL, timeout=30)
+        r.raise_for_status()
+        return {
+            gme_key(entry["gme"]): entry["img"]
+            for entry in r.json()
+            if entry.get("gme") and entry.get("img")
+        }
+
+    async def get_image_bytes(self, url: str) -> bytes:
+        """Download an image and return its raw bytes."""
+        r = await self.file_client.get(url, timeout=30)
+        r.raise_for_status()
+        return r.content
 
     async def get_audiofile(
         self,
